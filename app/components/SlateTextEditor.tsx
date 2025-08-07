@@ -1,14 +1,16 @@
 'use client'
 
 import React, { useCallback, useMemo, useState } from 'react'
-import { createEditor, Descendant, Editor, Element as SlateElement, Transforms, Text, BaseEditor } from 'slate'
-import { Slate, Editable, withReact, RenderElementProps, RenderLeafProps, ReactEditor } from 'slate-react'
+import { createEditor, Descendant, Editor, Element as SlateElement, Transforms, Text, BaseEditor, Path, Node } from 'slate'
+import { Slate, Editable, withReact, RenderElementProps, RenderLeafProps, ReactEditor, useSlate } from 'slate-react'
 import { withHistory } from 'slate-history'
 
 // 타입 정의
 type CustomElement = {
   type: 'paragraph' | 'heading-1' | 'heading-2' | 'heading-3' | 'bulleted-list' | 'numbered-list' | 'list-item' | 'blockquote' | 'code-block'
   children: CustomText[]
+  level?: number
+  listType?: 'bulleted' | 'numbered'
 }
 
 type CustomText = {
@@ -17,6 +19,8 @@ type CustomText = {
   italic?: boolean
   underline?: boolean
   code?: boolean
+  fontSize?: number
+  color?: string
 }
 
 declare module 'slate' {
@@ -53,28 +57,156 @@ const isMarkActive = (editor: Editor, format: keyof Omit<CustomText, 'text'>) =>
   return marks ? marks[format] === true : false
 }
 
+const isListItemActive = (editor: Editor) => {
+  const { selection } = editor
+  if (!selection) return false
+
+  const [match] = Array.from(
+    Editor.nodes(editor, {
+      match: n =>
+        !Editor.isEditor(n) &&
+        SlateElement.isElement(n) &&
+        (n as CustomElement).type === 'list-item',
+    })
+  )
+
+  return !!match
+}
+
+const getCurrentListItem = (editor: Editor) => {
+  const { selection } = editor
+  if (!selection) return null
+
+  const [match] = Array.from(
+    Editor.nodes(editor, {
+      match: n =>
+        !Editor.isEditor(n) &&
+        SlateElement.isElement(n) &&
+        (n as CustomElement).type === 'list-item',
+    })
+  )
+
+  return match ? (match[0] as CustomElement) : null
+}
+
+// 리스트 아이템의 인덱스를 계산하는 함수
+const getListItemIndex = (editor: Editor, path: Path, level: number, listType: 'bulleted' | 'numbered'): number => {
+  let index = 0
+  
+  // 현재 노드의 부모를 찾습니다
+  const parentPath = Path.parent(path)
+  
+  // 현재 노드의 인덱스를 가져옵니다
+  const currentIndex = path[path.length - 1]
+  
+  // 같은 레벨의 이전 리스트 아이템들을 세어봅니다
+  for (let i = 0; i < currentIndex; i++) {
+    const siblingPath = [...parentPath, i]
+    
+    try {
+      const siblingNode = Node.get(editor, siblingPath)
+      
+      if (SlateElement.isElement(siblingNode) && 
+          siblingNode.type === 'list-item' && 
+          (siblingNode.level || 0) === level &&
+          siblingNode.listType === listType) {
+        index++
+      }
+    } catch (e) {
+      // 노드가 존재하지 않을 경우 무시
+      continue
+    }
+  }
+  
+  return index
+}
+
+const getListMarker = (listType: 'bulleted' | 'numbered', level: number, index: number) => {
+  if (listType === 'bulleted') {
+    const markers = ['•', '◦', '▪']
+    return markers[level % 3] || '•'
+  } else {
+    if (level === 0) return `${index + 1}.`
+    if (level === 1) {
+      const letters = 'abcdefghijklmnopqrstuvwxyz'
+      return `${letters[index % 26]}.`
+    }
+    if (level === 2) {
+      const romans = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x']
+      return `${romans[index % 10] || 'i'}.`
+    }
+    return `${index + 1}.`
+  }
+}
+
+const toggleList = (editor: Editor, listType: 'bulleted' | 'numbered') => {
+  const currentItem = getCurrentListItem(editor)
+  
+  if (currentItem && currentItem.listType === listType) {
+    // 같은 타입의 리스트가 이미 활성화되어 있으면 해제
+    Transforms.setNodes(editor, { 
+      type: 'paragraph',
+      level: undefined,
+      listType: undefined
+    })
+  } else {
+    // 리스트 아이템으로 변환
+    Transforms.setNodes(editor, { 
+      type: 'list-item',
+      level: 0,
+      listType: listType
+    })
+  }
+}
+
+const increaseListLevel = (editor: Editor) => {
+  const currentItem = getCurrentListItem(editor)
+  if (!currentItem) return
+  
+  const currentLevel = currentItem.level || 0
+  if (currentLevel < 2) { // 최대 3레벨 (0, 1, 2)
+    Transforms.setNodes(editor, { 
+      level: currentLevel + 1
+    })
+  }
+}
+
+const decreaseListLevel = (editor: Editor) => {
+  const currentItem = getCurrentListItem(editor)
+  if (!currentItem) return
+  
+  const currentLevel = currentItem.level || 0
+  if (currentLevel > 0) {
+    Transforms.setNodes(editor, { 
+      level: currentLevel - 1
+    })
+  } else {
+    // 레벨 0에서 더 줄이면 일반 paragraph로 변환
+    Transforms.setNodes(editor, { 
+      type: 'paragraph',
+      level: undefined,
+      listType: undefined
+    })
+  }
+}
+
 const toggleBlock = (editor: Editor, format: string) => {
+  if (format === 'bulleted-list') {
+    toggleList(editor, 'bulleted')
+    return
+  }
+  if (format === 'numbered-list') {
+    toggleList(editor, 'numbered')
+    return
+  }
+
   const isActive = isBlockActive(editor, format)
-  const isList = LIST_TYPES.includes(format)
-
-  Transforms.unwrapNodes(editor, {
-    match: n =>
-      !Editor.isEditor(n) &&
-      SlateElement.isElement(n) &&
-      LIST_TYPES.includes((n as CustomElement).type),
-    split: true,
+  
+  Transforms.setNodes<SlateElement>(editor, {
+    type: isActive ? 'paragraph' : (format as any),
+    level: undefined,
+    listType: undefined
   })
-
-  const newProperties: Partial<SlateElement> = {
-    type: isActive ? 'paragraph' : isList ? 'list-item' : (format as any),
-  }
-
-  Transforms.setNodes<SlateElement>(editor, newProperties)
-
-  if (!isActive && isList) {
-    const block = { type: format as any, children: [] }
-    Transforms.wrapNodes(editor, block)
-  }
 }
 
 const toggleMark = (editor: Editor, format: keyof Omit<CustomText, 'text'>) => {
@@ -92,6 +224,23 @@ const Element = ({ attributes, children, element }: RenderElementProps) => {
   const style = { textAlign: (element as any).align }
   
   switch (element.type) {
+    case 'list-item':
+      const level = (element as CustomElement).level || 0
+      const listType = (element as CustomElement).listType || 'bulleted'
+      const paddingLeft = 20 + (level * 20) // 레벨에 따른 들여쓰기
+      
+      return (
+        <ListItemElement
+          attributes={attributes}
+          element={element as CustomElement}
+          style={style}
+          level={level}
+          listType={listType}
+          paddingLeft={paddingLeft}
+        >
+          {children}
+        </ListItemElement>
+      )
     case 'blockquote':
       return (
         <blockquote 
@@ -132,12 +281,6 @@ const Element = ({ attributes, children, element }: RenderElementProps) => {
           {children}
         </h3>
       )
-    case 'list-item':
-      return (
-        <li style={style} {...attributes}>
-          {children}
-        </li>
-      )
     case 'numbered-list':
       return (
         <ol style={style} {...attributes}>
@@ -170,7 +313,63 @@ const Element = ({ attributes, children, element }: RenderElementProps) => {
   }
 }
 
+// 별도의 리스트 아이템 컴포넌트
+const ListItemElement: React.FC<{
+  attributes: any
+  element: CustomElement
+  style: any
+  level: number
+  listType: 'bulleted' | 'numbered'
+  paddingLeft: number
+  children: React.ReactNode
+}> = ({ attributes, element, style, level, listType, paddingLeft, children }) => {
+  const editor = useSlate(); // ✅ 올바른 방법
+  
+  // 현재 엘리먼트의 경로를 찾습니다
+  const path = ReactEditor.findPath(editor, element)
+  
+  // 인덱스를 계산합니다
+  const index = getListItemIndex(editor, path, level, listType)
+  const marker = getListMarker(listType, level, index)
+  
+  return (
+    <div 
+      style={{
+        ...style,
+        paddingLeft: `${paddingLeft}px`,
+        display: 'flex',
+        alignItems: 'flex-start',
+        margin: '4px 0'
+      }} 
+      {...attributes}
+    >
+      <span 
+        contentEditable={false}
+        style={{ 
+          marginRight: '8px', 
+          minWidth: '20px',
+          fontSize: '14px',
+          fontWeight: listType === 'numbered' ? 'normal' : 'bold'
+        }}
+      >
+        {marker}
+      </span>
+      <div style={{ flex: 1 }}>{children}</div>
+    </div>
+  )
+}
+
 const Leaf = ({ attributes, children, leaf }: RenderLeafProps) => {
+  let style: React.CSSProperties = {}
+
+  if (leaf.fontSize) {
+    style.fontSize = `${leaf.fontSize}px`
+  }
+
+  if (leaf.color) {
+    style.color = leaf.color
+  }
+
   if (leaf.bold) {
     children = <strong>{children}</strong>
   }
@@ -183,7 +382,8 @@ const Leaf = ({ attributes, children, leaf }: RenderLeafProps) => {
           padding: '2px 4px',
           borderRadius: '3px',
           fontFamily: 'Monaco, Consolas, monospace',
-          fontSize: '14px'
+          fontSize: leaf.fontSize ? `${leaf.fontSize}px` : '14px',
+          color: leaf.color || '#333'
         }}
       >
         {children}
@@ -199,7 +399,7 @@ const Leaf = ({ attributes, children, leaf }: RenderLeafProps) => {
     children = <u>{children}</u>
   }
 
-  return <span {...attributes}>{children}</span>
+  return <span {...attributes} style={style}>{children}</span>
 }
 
 // 툴바 버튼 컴포넌트
@@ -257,10 +457,74 @@ const SlateTextEditor: React.FC = () => {
     },
   ])
 
+  const [fontSize, setFontSize] = useState<number>(16)
+  const [textColor, setTextColor] = useState<string>('#000000')
+
   const renderElement = useCallback((props: RenderElementProps) => <Element {...props} />, [])
   const renderLeaf = useCallback((props: RenderLeafProps) => <Leaf {...props} />, [])
 
+  const applyFontSize = (size: number) => {
+    const { selection } = editor
+    if (selection) {
+      Transforms.setNodes(
+        editor,
+        { fontSize: size },
+        { match: n => Text.isText(n), split: true }
+      )
+    }
+  }
+
+  const applyTextColor = (color: string) => {
+    const { selection } = editor
+    if (selection) {
+      Transforms.setNodes(
+        editor,
+        { color: color },
+        { match: n => Text.isText(n), split: true }
+      )
+    }
+  }
+
   const handleKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === 'Tab') {
+      event.preventDefault()
+      
+      if (event.shiftKey) {
+        // Shift + Tab: 리스트 레벨 감소
+        decreaseListLevel(editor)
+      } else {
+        // Tab: 리스트 레벨 증가
+        increaseListLevel(editor)
+      }
+      return
+    }
+
+    if (event.key === 'Enter') {
+      const currentItem = getCurrentListItem(editor)
+      if (currentItem) {
+        event.preventDefault()
+        
+        const { selection } = editor
+        if (selection) {
+          const currentText = Editor.string(editor, selection.focus.path)
+          
+          if (currentText.trim().length === 0) {
+            // 빈 리스트 아이템에서 Enter를 누르면 리스트에서 나가기
+            decreaseListLevel(editor)
+          } else {
+            // 내용이 있는 리스트 아이템에서 Enter를 누르면 새로운 리스트 아이템 생성
+            Transforms.insertNodes(editor, {
+              type: 'list-item',
+              level: currentItem.level || 0,
+              listType: currentItem.listType || 'bulleted',
+              children: [{ text: '' }],
+            })
+          }
+        }
+        return
+      }
+    }
+
     if (!event.ctrlKey && !event.metaKey) {
       return
     }
@@ -301,6 +565,18 @@ const SlateTextEditor: React.FC = () => {
     }
   }
 
+  const handleFontSizeChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const size = parseInt(event.target.value)
+    setFontSize(size)
+    applyFontSize(size)
+  }
+
+  const handleColorChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const color = event.target.value
+    setTextColor(color)
+    applyTextColor(color)
+  }
+
   return (
     <div style={{
       maxWidth: '800px',
@@ -321,6 +597,55 @@ const SlateTextEditor: React.FC = () => {
           borderBottom: '1px solid #e9ecef',
           flexWrap: 'wrap'
         }}>
+          {/* Font Size Selector */}
+          <select
+            value={fontSize}
+            onChange={handleFontSizeChange}
+            style={{
+              padding: '4px 8px',
+              borderRadius: '4px',
+              border: '1px solid #dee2e6',
+              background: 'white',
+              fontSize: '14px',
+              marginRight: '8px'
+            }}
+          >
+            <option value={10}>10px</option>
+            <option value={12}>12px</option>
+            <option value={14}>14px</option>
+            <option value={16}>16px</option>
+            <option value={18}>18px</option>
+            <option value={20}>20px</option>
+            <option value={24}>24px</option>
+            <option value={28}>28px</option>
+            <option value={32}>32px</option>
+            <option value={36}>36px</option>
+          </select>
+
+          {/* Color Picker */}
+          <input
+            type="color"
+            value={textColor}
+            onChange={handleColorChange}
+            style={{
+              width: '32px',
+              height: '32px',
+              border: 'none',
+              borderRadius: '4px',
+              cursor: 'pointer',
+              padding: '0',
+              marginRight: '8px'
+            }}
+            title="텍스트 색상"
+          />
+
+          <div style={{
+            width: '1px',
+            height: '24px',
+            background: '#dee2e6',
+            margin: '0 4px'
+          }} />
+
           <ToolbarButton
             format="bold"
             icon="B"
@@ -382,13 +707,13 @@ const SlateTextEditor: React.FC = () => {
           <ToolbarButton
             format="bulleted-list"
             icon="•"
-            isActive={isBlockActive(editor, 'bulleted-list')}
+            isActive={isListItemActive(editor) && getCurrentListItem(editor)?.listType === 'bulleted'}
             onMouseDown={handleToolbarMouseDown}
           />
           <ToolbarButton
             format="numbered-list"
             icon="1."
-            isActive={isBlockActive(editor, 'numbered-list')}
+            isActive={isListItemActive(editor) && getCurrentListItem(editor)?.listType === 'numbered'}
             onMouseDown={handleToolbarMouseDown}
           />
           <ToolbarButton
